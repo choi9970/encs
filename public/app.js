@@ -107,17 +107,32 @@ async function refreshStatus() {
 
 async function recordVisit() {
   try {
-    const response = await fetch("/api/analytics", {
+    let visitorId;
+    try {
+      visitorId = getVisitorId();
+    } catch {
+      // Even when browser storage is disabled, the totals are still readable.
+    }
+    const response = await fetch("/api/analytics", visitorId ? {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ visitorId: getVisitorId() })
-    });
+      body: JSON.stringify({ visitorId })
+    } : { cache: "no-store" });
+    if (!response.ok) throw new Error("Analytics unavailable");
     const data = await response.json();
     renderAnalytics(data);
   } catch {
     todayVisitors.textContent = "확인 실패";
     monthVisitors.textContent = "확인 실패";
-    analyticsNote.textContent = "방문 통계를 불러오지 못했습니다.";
+    visitorChart.replaceChildren();
+    const retry = document.createElement("button");
+    retry.className = "download-link";
+    retry.textContent = "방문 통계 다시 조회";
+    retry.addEventListener("click", () => {
+      retry.disabled = true;
+      recordVisit();
+    });
+    analyticsNote.replaceChildren(retry);
   }
 }
 
@@ -147,7 +162,7 @@ function renderVisitorChart(items) {
 
   const width = 236;
   const height = 104;
-  const padX = 8;
+  const padX = 15;
   const padTop = 24;
   const padBottom = 20;
   const max = Math.max(1, ...series.map((item) => Number(item.count || 0)));

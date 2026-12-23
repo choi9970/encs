@@ -67,7 +67,7 @@ export async function handleChatBody(body) {
     model: geminiResult.model,
     candidateCount: industryResult.candidates.length
   }).catch((error) => {
-    console.error("search log write failed", error.message || error);
+    reportStorageError("search log write", error);
   });
 
   return {
@@ -137,7 +137,15 @@ export function sendJson(res, status, data) {
   res.end(JSON.stringify(data));
 }
 
-async function recordSearchLog(entry) {
+const dayMs = 86400000;
+const logRetentionDays = 3;
+const logRetentionMs = logRetentionDays * dayMs;
+
+function reportStorageError(operation, error) {
+  console.error(operation, error.cause?.code || error.code || error.name);
+}
+
+export async function recordSearchLog(entry) {
   const now = Date.now();
   const payload = {
     id: entry.diagnosticId,
@@ -152,32 +160,32 @@ async function recordSearchLog(entry) {
   if (getPostgresLogStorage().enabled) {
     try {
       await insertPostgresLog(payload);
-      await prunePostgresLogs(now);
+      await prunePostgresLogs(now).catch((error) => reportStorageError("postgres cleanup", error));
       return;
     } catch (error) {
-      console.error("postgres log write failed", error.message || error);
+      reportStorageError("postgres log write", error);
     }
   }
 
   if (getSupabaseRestLogStorage().enabled) {
     try {
       await insertSupabaseRestLog(payload);
-      await pruneSupabaseRestLogs(now);
+      await pruneSupabaseRestLogs(now).catch((error) => reportStorageError("supabase cleanup", error));
       return;
     } catch (error) {
-      console.error("supabase rest log write failed", error.message || error);
+      reportStorageError("supabase log write", error);
     }
   }
 
-  const storage = getAnalyticsStorage();
-  if (!storage.enabled) return;
-  await kvCommand(["ZADD", analyticsKey("logs"), now, JSON.stringify(payload)]);
-  await pruneAnalyticsLogs(now);
-}
-
-async function pruneAnalyticsLogs(now = Date.now()) {
-  const retentionMs = 3 * 24 * 60 * 60 * 1000;
-  await kvCommand(["ZREMRANGEBYSCORE", analyticsKey("logs"), 0, now - retentionMs]);
+  if (!getAnalyticsStorage().enabled) return;
+  const key = analyticsKey("logs");
+  // Only IDs go in the sorted set. Each question and answer expires independently.
+  await kvTransaction([
+    ["SET", analyticsKey("log", payload.id), JSON.stringify(payload), "PX", logRetentionMs],
+    ["ZADD", key, now, payload.id],
+    ["ZREMRANGEBYSCORE", key, "-inf", now - logRetentionMs],
+    ["PEXPIRE", key, logRetentionMs]
+  ]);
 }
 
 function getAnalyticsStorage() {
@@ -258,17 +266,17 @@ async function prunePostgresLogs(now = Date.now()) {
   await ensurePostgresLogTable();
   const pool = await getPostgresPool();
   const table = quotePostgresTable(getPostgresLogStorage().table);
-  const cutoff = new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString();
+  const cutoff = new Date(now - logRetentionMs).toISOString();
   await pool.query(`delete from ${table} where created_at < $1`, [cutoff]);
 }
 
 async function getPostgresLogs(limit) {
   if (!getPostgresLogStorage().enabled) return null;
 
-  await prunePostgresLogs();
+  await prunePostgresLogs().catch((error) => reportStorageError("postgres cleanup", error));
   const pool = await getPostgresPool();
   const table = quotePostgresTable(getPostgresLogStorage().table);
-  const cutoff = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+  const cutoff = new Date(Date.now() - logRetentionMs).toISOString();
   const result = await pool.query(
     `select diagnostic_id, created_at, question, answer, api_key_index, model, candidate_count
        from ${table}
@@ -297,11 +305,11 @@ function quotePostgresTable(value) {
 }
 
 function getSupabaseRestLogStorage() {
-  const url = process.env.SUPABASE_URL || "";
+  const url = (process.env.SUPABASE_URL || "").trim().replace(/\/rest\/v1\/?$/, "");
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY || "";
-  const table = process.env.SUPABASE_LOG_TABLE || "ecensus_chat_logs";
+  const table = (process.env.SUPABASE_LOG_TABLE || "ecensus_chat_logs").trim().replace(/^public\./, "");
   return {
-    enabled: Boolean(url && serviceKey),
+    enabled: process.env.SUPABASE_LOG_ENABLED !== "false" && Boolean(url && serviceKey),
     url: url.replace(/\/$/, ""),
     serviceKey,
     table
@@ -314,18 +322,20 @@ async function supabaseRequest(pathname, options = {}) {
 
   const response = await fetch(`${storage.url}/rest/v1/${pathname}`, {
     ...options,
+    signal: AbortSignal.timeout(2500),
     headers: {
       apikey: storage.serviceKey,
-      Authorization: `Bearer ${storage.serviceKey}`,
+      ...(!storage.serviceKey.startsWith("sb_secret_") && { Authorization: `Bearer ${storage.serviceKey}` }),
       "Content-Type": "application/json",
       ...(options.headers || {})
     }
   });
 
   if (!response.ok) {
-    const text = await response.text().catch(() => "");
-    console.error("supabase log error", response.status, text.slice(0, 500));
-    throw new Error(`Supabase log request failed: ${response.status}`);
+    const code = (await response.json().catch(() => null))?.code;
+    throw Object.assign(new Error("Supabase log request failed"), {
+      code: /^PGRST\d+$/.test(code) ? code : `SUPABASE_HTTP_${response.status}`
+    });
   }
 
   if (response.status === 204) return null;
@@ -353,7 +363,7 @@ async function insertSupabaseRestLog(entry) {
 
 async function pruneSupabaseRestLogs(now = Date.now()) {
   const storage = getSupabaseRestLogStorage();
-  const cutoff = new Date(now - 3 * 24 * 60 * 60 * 1000).toISOString();
+  const cutoff = new Date(now - logRetentionMs).toISOString();
   const query = `${storage.table}?created_at=lt.${encodeURIComponent(cutoff)}`;
   await supabaseRequest(query, {
     method: "DELETE",
@@ -365,8 +375,8 @@ async function getSupabaseRestLogs(limit) {
   const storage = getSupabaseRestLogStorage();
   if (!storage.enabled) return null;
 
-  await pruneSupabaseRestLogs();
-  const cutoff = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+  await pruneSupabaseRestLogs().catch((error) => reportStorageError("supabase cleanup", error));
+  const cutoff = new Date(Date.now() - logRetentionMs).toISOString();
   const search = new URLSearchParams({
     select: "diagnostic_id,created_at,question,answer,api_key_index,model,candidate_count",
     created_at: `gte.${cutoff}`,
@@ -374,7 +384,7 @@ async function getSupabaseRestLogs(limit) {
     limit: String(limit)
   });
   const rows = await supabaseRequest(`${storage.table}?${search.toString()}`);
-  if (!Array.isArray(rows)) return null;
+  if (!Array.isArray(rows)) throw new Error("Invalid Supabase log response");
 
   return rows.map((row) => ({
     id: row.diagnostic_id,
@@ -387,60 +397,81 @@ async function getSupabaseRestLogs(limit) {
   }));
 }
 
-async function getSearchLogs(limit) {
-  try {
-    const postgresLogs = await getPostgresLogs(limit);
-    if (postgresLogs) return { logs: postgresLogs, storage: "postgres" };
-  } catch (error) {
-    console.error("postgres log read failed", error.message || error);
+async function getRedisLogs(limit) {
+  const cutoff = Date.now() - logRetentionMs;
+  const key = analyticsKey("logs");
+  const [, members] = await kvTransaction([
+    ["ZREMRANGEBYSCORE", key, "-inf", cutoff],
+    ["ZREVRANGE", key, 0, limit - 1]
+  ]);
+  if (!Array.isArray(members)) throw new Error("Invalid Redis log response");
+
+  // Older deployments stored the JSON payload directly in the sorted set.
+  const ids = members.filter((value) => value.startsWith("diag_"));
+  const raw = members.filter((value) => value.startsWith("{"));
+  if (ids.length) {
+    const [values] = await kvTransaction([["MGET", ...ids.map((id) => analyticsKey("log", id))]]);
+    raw.push(...values);
   }
+  return raw.flatMap((value) => {
+    try {
+      return value ? [JSON.parse(value)] : [];
+    } catch {
+      return [];
+    }
+  });
+}
 
-  try {
-    const supabaseRestLogs = await getSupabaseRestLogs(limit);
-    if (supabaseRestLogs) return { logs: supabaseRestLogs, storage: "supabase" };
-  } catch (error) {
-    console.error("supabase rest log read failed", error.message || error);
-  }
+async function getSearchLogs(requestedLimit) {
+  const limit = Number.isSafeInteger(requestedLimit) ? Math.max(1, Math.min(requestedLimit, 500)) : 100;
+  const sources = [];
+  if (getPostgresLogStorage().enabled) sources.push(["postgres", getPostgresLogs]);
+  else if (getSupabaseRestLogStorage().enabled) sources.push(["supabase", getSupabaseRestLogs]);
+  if (getAnalyticsStorage().enabled) sources.push(["kv", getRedisLogs]);
 
-  const storage = getAnalyticsStorage();
-  if (!storage.enabled) return { logs: [], storage: "none" };
-
-  await pruneAnalyticsLogs();
-  const logs = await kvCommand(["ZREVRANGE", analyticsKey("logs"), 0, limit - 1]);
-  return {
-    logs: (Array.isArray(logs) ? logs : [])
-    .map((item) => {
-      try {
-        return JSON.parse(item);
-      } catch {
-        return null;
+  const results = await Promise.allSettled(sources.map(([, read]) => read(limit)));
+  const available = [];
+  const logs = new Map();
+  const cutoff = Date.now() - logRetentionMs;
+  for (const [index, result] of results.entries()) {
+    const [name] = sources[index];
+    if (result.status === "rejected") {
+      reportStorageError(name + " log read", result.reason);
+      continue;
+    }
+    available.push(name);
+    for (const entry of result.value) {
+      if (Date.parse(entry?.createdAt) > cutoff) {
+        logs.set(entry.id || JSON.stringify(entry), entry);
       }
-    })
-    .filter(Boolean),
-    storage: "kv"
+    }
+  }
+  if (!available.length) throw new Error("Log storage unavailable");
+  return {
+    logs: [...logs.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, limit),
+    logStorage: available.length > 1 ? "mixed" : available[0],
+    logRetentionDays,
+    partial: available.length !== sources.length
   };
 }
 
-async function kvCommand(command) {
+async function kvTransaction(commands) {
   const storage = getAnalyticsStorage();
-  if (!storage.enabled) return null;
-
-  const response = await fetch(storage.url, {
+  const response = await fetch(`${storage.url}/multi-exec`, {
     method: "POST",
+    signal: AbortSignal.timeout(3000),
     headers: {
       Authorization: `Bearer ${storage.token}`,
       "Content-Type": "application/json"
     },
-    body: JSON.stringify(command)
+    body: JSON.stringify(commands)
   });
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok || data.error) {
-    console.error("analytics kv error", data.error || response.statusText);
-    return null;
+  const data = await response.json().catch(() => null);
+  if (!response.ok || !Array.isArray(data) || data.length !== commands.length ||
+      data.some((item) => item?.error || item?.result == null)) {
+    throw Object.assign(new Error("Redis request failed"), { code: `KV_HTTP_${response.status}` });
   }
-
-  return data.result ?? null;
+  return data.map((item) => item.result);
 }
 
 function analyticsKey(...parts) {
@@ -452,106 +483,46 @@ function sanitizeVisitorId(value) {
   return sanitized || `anonymous-${Date.now()}`;
 }
 
-function getKoreanDateKey(timestamp = Date.now()) {
-  return new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Seoul",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit"
-  }).format(timestamp);
-}
+const seoulDate = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Seoul", year: "numeric", month: "2-digit", day: "2-digit"
+});
 
-function getKoreanDayStartMs(offsetDays = 0) {
-  const now = new Date();
-  const korean = new Date(now.toLocaleString("en-US", { timeZone: "Asia/Seoul" }));
-  korean.setHours(0, 0, 0, 0);
-  korean.setDate(korean.getDate() - offsetDays);
-  return korean.getTime() - 9 * 60 * 60 * 1000;
-}
+async function getVisitors(visitorId) {
+  if (!getAnalyticsStorage().enabled) {
+    return { enabled: false, todayVisitors: null, monthVisitors: null, dailyVisitors: [], logRetentionDays };
+  }
 
-function getDailyVisitorRanges(days, now = Date.now()) {
-  return Array.from({ length: days }, (_, index) => {
-    const offset = days - index - 1;
-    const start = getKoreanDayStartMs(offset);
-    const end = offset === 0 ? now : getKoreanDayStartMs(offset - 1) - 1;
-    return {
-      date: getKoreanDateKey(start + 9 * 60 * 60 * 1000),
-      start,
-      end
-    };
-  });
+  const now = Date.now();
+  const today = seoulDate.format(now);
+  const midnight = Date.parse(today + "T00:00:00+09:00");
+  const days = Array.from({ length: 7 }, (_, index) => midnight - (6 - index) * dayMs);
+  const key = analyticsKey("visitors");
+  const commands = [];
+  if (visitorId) {
+    commands.push(["ZADD", key, "NX", now, `${today}:${visitorId}`]);
+    commands.push(["ZREMRANGEBYSCORE", key, "-inf", midnight - 29 * dayMs - 1]);
+  }
+  commands.push(["ZCOUNT", key, midnight - 29 * dayMs, now]);
+  for (const start of days) commands.push(["ZCOUNT", key, start, Math.min(now, start + dayMs - 1)]);
+  const results = await kvTransaction(commands);
+  const [monthVisitors, ...counts] = results.slice(-8).map(Number);
+  if (![monthVisitors, ...counts].every(Number.isSafeInteger)) throw new Error("Invalid visit counts");
+  return {
+    enabled: true,
+    todayVisitors: counts.at(-1),
+    monthVisitors,
+    dailyVisitors: days.map((start, index) => ({ date: seoulDate.format(start), count: counts[index] })),
+    logRetentionDays
+  };
 }
 
 export async function getAnalyticsData(options = {}) {
-  const storage = getAnalyticsStorage();
-  if (!storage.enabled) {
-    const data = {
-      enabled: false,
-      todayVisitors: null,
-      monthVisitors: null,
-      dailyVisitors: [],
-      logRetentionDays: 3
-    };
-    if (options.includeLogs) {
-      const limit = Math.max(1, Math.min(Number(options.limit || 100), 500));
-      const logResult = await getSearchLogs(limit);
-      data.logs = logResult.logs;
-      data.logStorage = logResult.storage;
-    }
-    return data;
-  }
-
-  const now = Date.now();
-  const todayStart = getKoreanDayStartMs(0);
-  const rollingStart = now - 30 * 24 * 60 * 60 * 1000;
-  const visitorKey = analyticsKey("visitors");
-  const dailyRanges = getDailyVisitorRanges(7, now);
-  const [todayVisitors, monthVisitors, ...dailyCounts] = await Promise.all([
-    kvCommand(["ZCOUNT", visitorKey, todayStart, now]),
-    kvCommand(["ZCOUNT", visitorKey, rollingStart, now]),
-    ...dailyRanges.map((item) => kvCommand(["ZCOUNT", visitorKey, item.start, item.end]))
-  ]);
-  const data = {
-    enabled: true,
-    todayVisitors: Number(todayVisitors || 0),
-    monthVisitors: Number(monthVisitors || 0),
-    dailyVisitors: dailyRanges.map((item, index) => ({
-      date: item.date,
-      count: Number(dailyCounts[index] || 0)
-    })),
-    logRetentionDays: 3
-  };
-
-  if (options.includeLogs) {
-    const limit = Math.max(1, Math.min(Number(options.limit || 100), 500));
-    const logResult = await getSearchLogs(limit);
-    data.logs = logResult.logs;
-    data.logStorage = logResult.storage;
-  }
-
-  return data;
+  if (options.includeLogs) return getSearchLogs(options.limit);
+  return getVisitors();
 }
 
 export async function recordVisit(body = {}) {
-  const storage = getAnalyticsStorage();
-  if (!storage.enabled) {
-    return {
-      enabled: false,
-      todayVisitors: null,
-      monthVisitors: null,
-      dailyVisitors: []
-    };
-  }
-
-  const now = Date.now();
-  const visitorId = sanitizeVisitorId(body.visitorId);
-  const today = getKoreanDateKey(now);
-  const visitorKey = analyticsKey("visitors");
-  const member = `${today}:${visitorId}`;
-  await kvCommand(["ZADD", visitorKey, "NX", now, member]);
-  await kvCommand(["ZREMRANGEBYSCORE", visitorKey, 0, now - 35 * 24 * 60 * 60 * 1000]);
-
-  return getAnalyticsData();
+  return getVisitors(sanitizeVisitorId(body?.visitorId));
 }
 
 async function callGemini(apiKeys, prompt, diagnosticId, options = {}) {

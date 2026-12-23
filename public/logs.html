@@ -17,12 +17,12 @@
       </header>
 
       <form id="logsForm" class="logs-toolbar">
-        <input id="adminToken" type="password" autocomplete="current-password" placeholder="관리자 토큰" />
+        <input id="adminToken" type="password" autocomplete="current-password" aria-label="관리자 토큰" placeholder="관리자 토큰" required />
         <input id="logLimit" type="number" min="1" max="500" value="100" aria-label="조회 개수" />
         <button type="submit">조회</button>
       </form>
 
-      <p id="logsStatus" class="panel-note">관리자 토큰을 입력하고 조회하세요.</p>
+      <p id="logsStatus" class="panel-note" role="status">관리자 토큰을 입력하고 조회하세요.</p>
       <section id="logsList" class="logs-list" aria-label="최근 검색 답변 로그"></section>
     </main>
 
